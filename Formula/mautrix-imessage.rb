@@ -15,17 +15,22 @@ class MautrixImessage < Formula
   version "2026.05.14"
   sha256 "7286820d1ef9642f7459581e823777f8bcf6888929666a8ab7d759c4ce5cf140"
   license "AGPL-3.0-or-later"
-  revision 4
+  revision 5
 
   depends_on "cmake" => :build
   depends_on "go" => :build
+  depends_on "pkgconf" => :build
   # Runtime, for media conversion: macOS ships sips (HEIC->JPEG) and
   # afconvert (CAF->M4A), but nothing that converts MOV/3GP video to MP4.
   # Without ffmpeg the history importer leaves videos in a format no browser
   # plays, and does so SILENTLY — it falls back to the system tools and
-  # reports no error. Declared here so the connector never installs half a
-  # converter.
+  # reports no error. The bridge itself execs `ffmpeg` from PATH for voice
+  # messages (CAF -> ogg/opus): see the service's PATH below. Declared here
+  # so the connector never installs half a converter.
   depends_on "ffmpeg"
+  # HEIC/HEIF photos from the iPhone -> JPEG for Matrix clients (built with
+  # the `libheif` tag, see install). Linked dynamically.
+  depends_on "libheif"
   depends_on :macos
 
   # mautrix-imessage pins a legacy mautrix-go (v0.16.x line) whose crypto
@@ -49,11 +54,6 @@ class MautrixImessage < Formula
     url "https://gitlab.matrix.org/matrix-org/olm/-/archive/3.2.16/olm-3.2.16.tar.gz"
     sha256 "1e90f9891009965fd064be747616da46b232086fe270b77605ec9bda34272a68"
   end
-
-  # The upstream-optional `libheif` build tag is NOT enabled: it pins Go
-  # bindings (strukturag/libheif v1.19.x) that don't compile against current
-  # brew libheif headers. HEIF->JPEG conversion is disabled, same as
-  # upstream's default build.
 
   def install
     olm_prefix = buildpath/"olm-prefix"
@@ -308,8 +308,18 @@ class MautrixImessage < Formula
 
     ENV.append "CGO_CFLAGS", "-I#{olm_prefix}/include"
     ENV.append "CGO_LDFLAGS", "-L#{olm_prefix}/lib"
+    # HEIF -> JPEG (`convert_heif` in the bridge config). Without the
+    # `libheif` tag, upstream's no-heif.go still claims CanConvertHEIF and
+    # every iPhone photo logs "compiled without libheif" and reaches Matrix
+    # as a HEIC most clients cannot show. The pinned commit requires the Go
+    # bindings v1.19.5, whose cgo no longer compiles against current libheif
+    # headers (typed enums): require the bindings of the exact libheif this
+    # build links against, so headers and bindings always match. They talk
+    # to libheif through pkg-config (hence pkgconf at build time).
+    system "go", "mod", "edit", "-require=github.com/strukturag/libheif@v#{Formula["libheif"].version}"
+    system "go", "mod", "download", "github.com/strukturag/libheif"
     ldflags = "-X main.Commit=#{PINNED_COMMIT} -X main.Tag=v#{version}"
-    system "go", "build", *std_go_args(ldflags:)
+    system "go", "build", *std_go_args(ldflags:, tags: "libheif")
     # Shipped so config generators can start from the exact example that
     # matches this build, instead of fetching one from master.
     pkgshare.install "example-config.yaml"
@@ -322,6 +332,10 @@ class MautrixImessage < Formula
   service do
     run [opt_bin/"mautrix-imessage", "-c", "#{Dir.home}/Library/Application Support/mautrix-imessage/config.yaml"]
     keep_alive true
+    # launchd's default PATH is /usr/bin:/bin:/usr/sbin:/sbin: without this
+    # the bridge never finds Homebrew's ffmpeg ("exec: ffmpeg: executable
+    # file not found in $PATH") and voice messages stay CAF.
+    environment_variables PATH: std_service_path_env
     working_dir "#{Dir.home}/Library/Application Support/mautrix-imessage"
     log_path "#{Dir.home}/Library/Application Support/mautrix-imessage/logs/stdout.log"
     error_log_path "#{Dir.home}/Library/Application Support/mautrix-imessage/logs/stderr.log"
@@ -342,6 +356,9 @@ class MautrixImessage < Formula
            "-r", testpath/"registration.yaml"
     assert_path_exists testpath/"registration.yaml"
     assert_match "as_token", (testpath/"registration.yaml").read
+    # Built with the libheif tag: a build that silently fell back to
+    # no-heif.go would not link it.
+    assert_match "libheif", shell_output("otool -L #{bin}/mautrix-imessage")
   end
 end
 
