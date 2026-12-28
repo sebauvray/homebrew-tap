@@ -15,7 +15,7 @@ class MautrixImessage < Formula
   version "2026.05.14"
   sha256 "7286820d1ef9642f7459581e823777f8bcf6888929666a8ab7d759c4ce5cf140"
   license "AGPL-3.0-or-later"
-  revision 6
+  revision 7
 
   depends_on "cmake" => :build
   depends_on "go" => :build
@@ -62,6 +62,26 @@ class MautrixImessage < Formula
   # `imessage.mark_read_in_messages` (default true; the config upgrade adds
   # it to existing configs). Needs no new macOS grant: open(1), lsappinfo(1)
   # and the Full Disk Access the bridge already has. Logs counts only.
+  #
+  # Catch-up of what a stopped bridge missed (catchup.go): upstream's forward
+  # backfill asks chat.db, per portal, for what is newer than the LAST
+  # bridged message, so one live message after an outage hides the whole
+  # hole (a bridge killed and restarted in a loop relays a message now and
+  # then). At startup, every message of the last `catchup_hours` (168) whose
+  # GUID is neither in the bridge database nor in the history importer's
+  # state (`catchup_known_events_file`) goes, oldest first, through the live
+  # handler, with its real time. Above `catchup_max_messages` (300) nothing
+  # is sent; `catchup_dry_run` logs the counts only. Logs: counts and hashed
+  # chat IDs, never a text, a number or an address.
+  #
+  # Edits and unsends made in Messages (imessage/mac/changes.go): Messages
+  # rewrites the row in place (date_edited, date_retracted, attributedBody)
+  # and the ROWID watcher never saw it. After each chat.db change, and at
+  # startup from a checkpoint kept in the bridge database (kv_store
+  # `fh_changes_checkpoint`), the rows edited or unsent since are handed to
+  # the bridge: an edit becomes an m.replace of the text part, dated when it
+  # was made; an unsend a redaction. Matrix -> iMessage edits stay
+  # unsupported: Messages' AppleScript dictionary cannot edit or unsend.
   patch :DATA
 
   resource "libolm" do
@@ -1774,3 +1794,924 @@ index 0000000..e12fd7e
 +
 +// initMarkRead: marking read in Messages.app exists only on the Mac connector.
 +func (br *IMBridge) initMarkRead() {}
+diff --git a/catchup.go b/catchup.go
+new file mode 100644
+index 0000000..961b2e3
+--- /dev/null
++++ b/catchup.go
+@@ -0,0 +1,290 @@
++// mautrix-imessage - A Matrix-iMessage puppeting bridge.
++// Copyright (C) 2026 FlowHub
++//
++// This program is free software: you can redistribute it and/or modify
++// it under the terms of the GNU Affero General Public License as published by
++// the Free Software Foundation, either version 3 of the License, or
++// (at your option) any later version.
++//
++// This program is distributed in the hope that it will be useful,
++// but WITHOUT ANY WARRANTY; without even the implied warranty of
++// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++// GNU Affero General Public License for more details.
++//
++// You should have received a copy of the GNU Affero General Public License
++// along with this program.  If not, see <https://www.gnu.org/licenses/>.
++
++package main
++
++// Catch-up at startup of what a stopped bridge missed.
++//
++// The upstream forward backfill asks chat.db, per portal, for the messages
++// newer than the LAST bridged one. One live message after an outage moves that
++// mark past the whole hole: a bridge killed and restarted in a loop relays a
++// message now and then, and everything received in between is never bridged.
++//
++// Here the question is per MESSAGE: every message of the last catchup_hours
++// whose GUID the bridge never stored (nor the history importer) is handed,
++// oldest first, to the same handler as the live ones, which sends it with its
++// real time. The edits and unsends made in Messages since the saved
++// checkpoint are applied the same way. Logs carry counts and hashed chat IDs,
++// never a text, a number or an address.
++
++import (
++	"crypto/sha256"
++	"encoding/hex"
++	"encoding/json"
++	"os"
++	"strconv"
++	"sync"
++	"time"
++
++	"maunium.net/go/mautrix/event"
++
++	"go.mau.fi/mautrix-imessage/database"
++	"go.mau.fi/mautrix-imessage/imessage"
++)
++
++const kvChangesCheckpoint = "fh_changes_checkpoint"
++
++var changesCheckpointLock sync.Mutex
++
++func hashedChat(guid string) string {
++	sum := sha256.Sum256([]byte(guid))
++	return hex.EncodeToString(sum[:4])
++}
++
++// knownImportedGUIDs reads the history importer's state: the GUIDs it already
++// wrote to Matrix itself, which the bridge database does not know.
++func knownImportedGUIDs(path string) map[string]bool {
++	known := map[string]bool{}
++	if path == "" {
++		return known
++	}
++	data, err := os.ReadFile(path)
++	if err != nil {
++		return known
++	}
++	var state struct {
++		Events map[string]string `json:"evenements"`
++	}
++	if json.Unmarshal(data, &state) == nil {
++		for guid := range state.Events {
++			known[guid] = true
++		}
++	}
++	return known
++}
++
++type bridgedChecker interface {
++	isBridged(guid string) bool
++}
++
++type dbBridgedChecker struct{ db *database.Database }
++
++func (c dbBridgedChecker) isBridged(guid string) bool {
++	var one int
++	err := c.db.QueryRow("SELECT 1 FROM message WHERE guid=$1 UNION ALL SELECT 1 FROM tapback WHERE guid=$1 LIMIT 1", guid).Scan(&one)
++	return err == nil
++}
++
++func isEmptyMessage(msg *imessage.Message) bool {
++	return msg.Tapback == nil && len(msg.Text) == 0 && len(msg.Subject) == 0 && len(msg.Attachments) == 0
++}
++
++type catchupStat struct {
++	Count, FromMe, Tapbacks int
++	First, Last             time.Time
++}
++
++// selectMissed keeps, oldest first and once each, the messages that were never
++// bridged. Group actions and empty rows (unsent messages) are left alone.
++func selectMissed(msgs []*imessage.Message, checker bridgedChecker, known map[string]bool) ([]*imessage.Message, map[string]*catchupStat) {
++	seen := map[string]bool{}
++	stats := map[string]*catchupStat{}
++	var missed []*imessage.Message
++	for _, msg := range msgs {
++		if msg.ItemType != imessage.ItemTypeMessage || seen[msg.GUID] || known[msg.GUID] || isEmptyMessage(msg) {
++			continue
++		}
++		seen[msg.GUID] = true
++		if checker.isBridged(msg.GUID) {
++			continue
++		}
++		missed = append(missed, msg)
++		key := hashedChat(msg.ChatGUID)
++		st, ok := stats[key]
++		if !ok {
++			st = &catchupStat{First: msg.Time}
++			stats[key] = st
++		}
++		st.Count++
++		if msg.IsFromMe {
++			st.FromMe++
++		}
++		if msg.Tapback != nil {
++			st.Tapbacks++
++		}
++		st.Last = msg.Time
++	}
++	return missed, stats
++}
++
++func (br *IMBridge) changesCheckpoint(floor time.Time) time.Time {
++	if v := br.DB.KV.Get(kvChangesCheckpoint); v != "" {
++		if ms, err := strconv.ParseInt(v, 10, 64); err == nil && time.UnixMilli(ms).After(floor) {
++			return time.UnixMilli(ms)
++		}
++	}
++	return floor
++}
++
++// noteChange moves the saved checkpoint past an edit or unsend just applied.
++func (br *IMBridge) noteChange(at time.Time) {
++	if at.IsZero() {
++		return
++	}
++	changesCheckpointLock.Lock()
++	defer changesCheckpointLock.Unlock()
++	if v := br.DB.KV.Get(kvChangesCheckpoint); v != "" {
++		if ms, err := strconv.ParseInt(v, 10, 64); err == nil && ms >= at.UnixMilli() {
++			return
++		}
++	}
++	br.DB.KV.Set(kvChangesCheckpoint, strconv.FormatInt(at.UnixMilli(), 10))
++}
++
++func (br *IMBridge) CatchUp() {
++	cfg := br.Config.Bridge.Backfill
++	if cfg.CatchupHours <= 0 {
++		br.ZLog.Debug().Msg("Catch-up disabled (catchup_hours is 0)")
++		return
++	}
++	injector, ok := br.IM.(imessage.MessageInjector)
++	if !ok {
++		br.ZLog.Debug().Msg("Catch-up not supported by this connector")
++		return
++	}
++	floor := time.Now().Add(-time.Duration(cfg.CatchupHours) * time.Hour)
++	checker := dbBridgedChecker{br.DB}
++
++	// Edits and unsends first, on messages already bridged only: a message
++	// still missing is bridged below with its latest text.
++	if tracker, ok := br.IM.(imessage.ChangeTracker); ok {
++		since := br.changesCheckpoint(floor)
++		changed, err := tracker.ChangesSince(since)
++		if err != nil {
++			br.ZLog.Warn().Err(err).Msg("Catch-up: failed to read edits and unsends")
++		}
++		edits, unsends := 0, 0
++		for _, msg := range changed {
++			if !checker.isBridged(msg.GUID) {
++				continue
++			}
++			if msg.IsRetracted {
++				unsends++
++			} else {
++				edits++
++			}
++			if !cfg.CatchupDryRun {
++				injector.InjectMessage(msg)
++			}
++		}
++		br.ZLog.Info().Int("edits", edits).Int("unsends", unsends).Time("since", since).
++			Bool("dry_run", cfg.CatchupDryRun).Msg("Catch-up: edits and unsends made in Messages")
++	}
++
++	msgs, err := br.IM.GetMessagesSinceDate("", floor, "")
++	if err != nil {
++		br.ZLog.Error().Err(err).Msg("Catch-up: failed to read chat.db")
++		return
++	}
++	missed, stats := selectMissed(msgs, checker, knownImportedGUIDs(cfg.CatchupKnownEventsFile))
++	for chat, st := range stats {
++		br.ZLog.Info().Str("chat_hash", chat).Int("missed", st.Count).Int("from_me", st.FromMe).
++			Int("tapbacks", st.Tapbacks).Time("first", st.First).Time("last", st.Last).
++			Msg("Catch-up: missed messages in chat")
++	}
++	if len(missed) > cfg.CatchupMaxMessages && cfg.CatchupMaxMessages > 0 {
++		br.ZLog.Error().Int("missed", len(missed)).Int("max", cfg.CatchupMaxMessages).
++			Msg("Catch-up: too many missed messages, nothing sent (raise catchup_max_messages after checking)")
++		return
++	}
++	if cfg.CatchupDryRun {
++		br.ZLog.Info().Int("missed", len(missed)).Int("chats", len(stats)).Int("read", len(msgs)).
++			Msg("Catch-up (dry run): nothing sent")
++		return
++	}
++	for _, msg := range missed {
++		injector.InjectMessage(msg)
++	}
++	br.ZLog.Info().Int("missed", len(missed)).Int("chats", len(stats)).Int("read", len(msgs)).
++		Msg("Catch-up: missed messages handed to the bridge")
++}
++
++// handleiMessageEdit applies an edit made in Messages to the bridged message:
++// an m.replace of its text part, dated when the edit was made.
++func (portal *Portal) handleiMessageEdit(msg *imessage.Message) bool {
++	if len(msg.Text) == 0 {
++		portal.zlog.Warn().Str("message_guid", msg.GUID).Msg("Edited message has no readable text, edit not bridged")
++		return false
++	}
++	intent := portal.getIntentForMessage(msg, nil)
++	if intent == nil {
++		return false
++	}
++	parts := portal.convertiMessage(msg, intent)
++	textIndex := -1
++	for i, part := range parts {
++		if part.Type == event.EventMessage && part.Content != nil &&
++			(part.Content.MsgType == event.MsgText || part.Content.MsgType == event.MsgNotice || part.Content.MsgType == event.MsgEmote) {
++			textIndex = i
++		}
++	}
++	if textIndex < 0 {
++		portal.zlog.Warn().Str("message_guid", msg.GUID).Msg("Edited message has no text part, edit not bridged")
++		return false
++	}
++	target := portal.bridge.DB.Message.GetByGUID(portal.GUID, msg.GUID, textIndex)
++	if target == nil {
++		target = portal.bridge.DB.Message.GetLastByGUID(portal.GUID, msg.GUID)
++	}
++	if target == nil || target.MXID == "" {
++		return false
++	}
++	converted := parts[textIndex]
++	converted.Content.SetEdit(target.MXID)
++	ts := msg.ChangedAt.UnixMilli()
++	if msg.ChangedAt.IsZero() {
++		ts = 0
++	}
++	resp, err := portal.sendMessage(intent, converted.Type, converted.Content, converted.Extra, ts)
++	if err != nil {
++		portal.zlog.Error().Err(err).Str("message_guid", msg.GUID).Msg("Failed to bridge edit")
++		return false
++	}
++	portal.zlog.Debug().Str("message_guid", msg.GUID).Str("edit_event_id", resp.EventID.String()).
++		Str("target_event_id", target.MXID.String()).Msg("Bridged edit made in Messages")
++	return true
++}
++
++// handleiMessageChange is the part of HandleiMessage for a message edited or
++// unsent in Messages. It returns false when the message was never bridged, so
++// that an edited one is bridged as new (with its latest text).
++func (portal *Portal) handleiMessageChange(msg *imessage.Message, dbMessage *database.Message) (handled bool) {
++	defer func() {
++		if handled {
++			portal.bridge.noteChange(msg.ChangedAt)
++		}
++	}()
++	if dbMessage == nil || dbMessage.MXID == "" {
++		// An unsent message we never had: nothing to remove.
++		return msg.IsRetracted
++	}
++	if msg.IsRetracted {
++		portal.HandleMessageRevoke(*msg)
++		return true
++	}
++	portal.handleiMessageEdit(msg)
++	return true
++}
+diff --git a/catchup_test.go b/catchup_test.go
+new file mode 100644
+index 0000000..5f50a13
+--- /dev/null
++++ b/catchup_test.go
+@@ -0,0 +1,82 @@
++package main
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++
++	"go.mau.fi/mautrix-imessage/imessage"
++)
++
++type fakeChecker map[string]bool
++
++func (f fakeChecker) isBridged(guid string) bool { return f[guid] }
++
++func msgAt(guid, chat string, t time.Time, text string) *imessage.Message {
++	return &imessage.Message{GUID: guid, ChatGUID: chat, Time: t, Text: text, ItemType: imessage.ItemTypeMessage}
++}
++
++func TestSelectMissedKeepsOnlyWhatWasNeverBridged(t *testing.T) {
++	base := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
++	fromMe := msgAt("mine", "any;-;a", base.Add(4*time.Minute), "x")
++	fromMe.IsFromMe = true
++	tapback := msgAt("tap", "any;-;a", base.Add(5*time.Minute), "")
++	tapback.Tapback = &imessage.Tapback{TargetGUID: "bridged"}
++	group := msgAt("rename", "any;-;g", base.Add(6*time.Minute), "")
++	group.ItemType = imessage.ItemTypeName
++	msgs := []*imessage.Message{
++		msgAt("bridged", "any;-;a", base, "x"), // already in the bridge database
++		msgAt("hole-1", "any;-;a", base.Add(time.Minute), "x"),
++		msgAt("imported", "any;-;b", base.Add(2*time.Minute), "x"), // written by the importer
++		msgAt("unsent", "any;-;a", base.Add(3*time.Minute), ""),    // empty row
++		fromMe,
++		tapback,
++		group,
++		msgAt("hole-1", "any;-;a", base.Add(time.Minute), "x"), // same row twice (joined chats)
++		msgAt("hole-2", "any;-;b", base.Add(7*time.Minute), "x"),
++	}
++	missed, stats := selectMissed(msgs, fakeChecker{"bridged": true}, map[string]bool{"imported": true})
++	var guids []string
++	for _, m := range missed {
++		guids = append(guids, m.GUID)
++	}
++	want := []string{"hole-1", "mine", "tap", "hole-2"}
++	if len(guids) != len(want) {
++		t.Fatalf("missed = %v, want %v", guids, want)
++	}
++	for i := range want {
++		if guids[i] != want[i] {
++			t.Fatalf("missed = %v, want %v (oldest first)", guids, want)
++		}
++	}
++	a := stats[hashedChat("any;-;a")]
++	if a == nil || a.Count != 3 || a.FromMe != 1 || a.Tapbacks != 1 || !a.First.Equal(base.Add(time.Minute)) {
++		t.Errorf("stats of chat a: %+v", a)
++	}
++	if b := stats[hashedChat("any;-;b")]; b == nil || b.Count != 1 {
++		t.Errorf("stats of chat b: %+v", b)
++	}
++}
++
++func TestHashedChatHidesTheIdentifier(t *testing.T) {
++	h := hashedChat("any;-;+33600000000")
++	if len(h) != 8 || h == hashedChat("any;-;+33600000001") {
++		t.Errorf("hash %q", h)
++	}
++}
++
++func TestKnownImportedGUIDs(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "import-etat.json")
++	if err := os.WriteFile(path, []byte(`{"execution": "1", "evenements": {"G1": "$e1", "G2": "$e2"}}`), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	known := knownImportedGUIDs(path)
++	if !known["G1"] || !known["G2"] || len(known) != 2 {
++		t.Errorf("known = %v", known)
++	}
++	if len(knownImportedGUIDs(filepath.Join(dir, "absent.json"))) != 0 || len(knownImportedGUIDs("")) != 0 {
++		t.Error("a missing file must give no GUID")
++	}
++}
+diff --git a/config/bridge.go b/config/bridge.go
+index 18d5e92..456163b 100644
+--- a/config/bridge.go
++++ b/config/bridge.go
+@@ -57,7 +57,12 @@ type BridgeConfig struct {
+ 		InitialLimit         int     `yaml:"initial_limit"`
+ 		InitialSyncMaxAge    float64 `yaml:"initial_sync_max_age"`
+ 		UnreadHoursThreshold int     `yaml:"unread_hours_threshold"`
+-		Immediate            struct {
++		// Catch-up of what a stopped bridge missed (FlowHub fork, catchup.go).
++		CatchupHours           int    `yaml:"catchup_hours"`
++		CatchupMaxMessages     int    `yaml:"catchup_max_messages"`
++		CatchupDryRun          bool   `yaml:"catchup_dry_run"`
++		CatchupKnownEventsFile string `yaml:"catchup_known_events_file"`
++		Immediate              struct {
+ 			MaxEvents int `yaml:"max_events"`
+ 		} `yaml:"immediate"`
+ 
+diff --git a/config/upgrade.go b/config/upgrade.go
+index 78da8d9..7303267 100644
+--- a/config/upgrade.go
++++ b/config/upgrade.go
+@@ -83,6 +83,10 @@ func DoUpgrade(helper *up.Helper) {
+ 	helper.Copy(up.Bool, "bridge", "backfill", "enable")
+ 	helper.Copy(up.Int, "bridge", "backfill", "unread_hours_threshold")
+ 	helper.Copy(up.Bool, "bridge", "backfill", "only_backfill")
++	helper.Copy(up.Int, "bridge", "backfill", "catchup_hours")
++	helper.Copy(up.Int, "bridge", "backfill", "catchup_max_messages")
++	helper.Copy(up.Bool, "bridge", "backfill", "catchup_dry_run")
++	helper.Copy(up.Str, "bridge", "backfill", "catchup_known_events_file")
+ 	helper.Copy(up.Int, "bridge", "backfill", "immediate", "max_events")
+ 	helper.Copy(up.List, "bridge", "backfill", "deferred")
+ 	helper.Copy(up.Bool, "bridge", "periodic_sync")
+diff --git a/example-config.yaml b/example-config.yaml
+index 58baf9e..bb211a5 100644
+--- a/example-config.yaml
++++ b/example-config.yaml
+@@ -163,6 +163,23 @@ bridge:
+         # If a backfilled chat is older than this number of hours, mark it as read even if it's unread on iMessage.
+         # Set to -1 to let any chat be unread.
+         unread_hours_threshold: 720
++        # Catch-up at startup: every message of the last `catchup_hours` hours
++        # that is in chat.db but was never bridged (bridge stopped, relay cut,
++        # killed mid-way) is bridged now, oldest first, with its real time.
++        # A message counts as bridged when its GUID is in the bridge database
++        # (or in `catchup_known_events_file`, the history importer's state).
++        # Edits and unsends made in Messages since the last run are applied
++        # too (m.replace, redaction). 0 disables the catch-up.
++        catchup_hours: 168
++        # Above this many missed messages, nothing is sent and the bridge says
++        # so in its log: that looks like a broken database, not an outage.
++        catchup_max_messages: 300
++        # Log what the catch-up would send (counts only), send nothing.
++        catchup_dry_run: false
++        # JSON file whose "evenements" object maps message GUIDs already
++        # written to Matrix by the history importer. Relative to the working
++        # directory; a missing file is ignored.
++        catchup_known_events_file: import-etat.json
+ 
+         #########################################################################
+         # The settings below are only applicable if you are:                    #
+diff --git a/imessage/interface.go b/imessage/interface.go
+index 719002b..7385353 100644
+--- a/imessage/interface.go
++++ b/imessage/interface.go
+@@ -52,6 +52,20 @@ type VenturaFeatures interface {
+ 	EditMessage(chatID, targetGUID string, newText string, targetPart int) (*SendResponse, error)
+ }
+ 
++// ChangeTracker is implemented by connectors that learn about edits and
++// unsends after the fact (mac: rows updated in place in chat.db).
++type ChangeTracker interface {
++	// ChangesSince returns the messages edited or unsent after since, oldest
++	// change first, flagged IsEdited or IsRetracted, with ChangedAt.
++	ChangesSince(since time.Time) ([]*Message, error)
++}
++
++// MessageInjector lets the bridge hand a message to the connector's own
++// message channel, so that it is handled in order with the live ones.
++type MessageInjector interface {
++	InjectMessage(msg *Message)
++}
++
+ type API interface {
+ 	Start(readyCallback func()) error
+ 	Stop()
+diff --git a/imessage/mac/changes.go b/imessage/mac/changes.go
+new file mode 100644
+index 0000000..ad9b036
+--- /dev/null
++++ b/imessage/mac/changes.go
+@@ -0,0 +1,213 @@
++// mautrix-imessage - A Matrix-iMessage puppeting bridge.
++// Copyright (C) 2026 FlowHub
++//
++// This program is free software: you can redistribute it and/or modify
++// it under the terms of the GNU Affero General Public License as published by
++// the Free Software Foundation, either version 3 of the License, or
++// (at your option) any later version.
++//
++// This program is distributed in the hope that it will be useful,
++// but WITHOUT ANY WARRANTY; without even the implied warranty of
++// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++// GNU Affero General Public License for more details.
++//
++// You should have received a copy of the GNU Affero General Public License
++// along with this program.  If not, see <https://www.gnu.org/licenses/>.
++
++package mac
++
++// Edits and unsends made in Messages.
++//
++// Messages records an edit or an unsend IN PLACE: the row of the message keeps
++// its ROWID, gets date_edited (and date_retracted for an unsend) and a new
++// attributedBody. The watcher only reads rows past the last ROWID it saw, so
++// it never saw them: an edited message stayed with its first text on Matrix.
++//
++// changeTracker reads the rows whose date_edited or date_retracted moved past
++// a checkpoint, after every chat.db change and once at startup from the
++// bridge's saved checkpoint, and hands them to the bridge flagged IsEdited or
++// IsRetracted, with ChangedAt, through the same channel as new messages.
++
++import (
++	"database/sql"
++	"fmt"
++	"strings"
++	"sync"
++	"time"
++
++	"go.mau.fi/mautrix-imessage/imessage"
++)
++
++const changedRowsQuery = `
++SELECT message.guid, COALESCE(message.date_edited, 0), COALESCE(message.date_retracted, 0)
++FROM message
++WHERE message.date_edited > $1 OR COALESCE(message.date_retracted, 0) > $1
++ORDER BY MAX(COALESCE(message.date_edited, 0), COALESCE(message.date_retracted, 0)) ASC
++LIMIT 500
++`
++
++const attributedBodyQuery = `SELECT attributedBody FROM message WHERE guid = $1`
++
++type changeTracker struct {
++	lock  sync.Mutex
++	since int64 // Apple-epoch nanoseconds
++	rows  *sql.Stmt
++	body  *sql.Stmt
++}
++
++type changedRow struct {
++	GUID      string
++	Edited    int64
++	Retracted int64
++}
++
++func (c changedRow) changedAt() int64 {
++	if c.Retracted > c.Edited {
++		return c.Retracted
++	}
++	return c.Edited
++}
++
++func appleNanos(t time.Time) int64 {
++	return t.UnixNano() - imessage.AppleEpoch.UnixNano()
++}
++
++func fromAppleNanos(ns int64) time.Time {
++	return time.Unix(imessage.AppleEpoch.Unix(), ns)
++}
++
++// prepareChanges is best effort: an old macOS without date_edited simply has
++// no edits to follow.
++func (mac *macOSDatabase) prepareChanges() {
++	if !columnExists(mac.chatDB, "message", "date_edited") {
++		mac.log.Infoln("chat.db has no date_edited column: edits and unsends are not followed")
++		return
++	}
++	query := changedRowsQuery
++	if !columnExists(mac.chatDB, "message", "date_retracted") {
++		query = strings.ReplaceAll(query, "COALESCE(message.date_retracted, 0)", "0")
++	}
++	rows, err := mac.chatDB.Prepare(query)
++	if err != nil {
++		mac.log.Warnln("Failed to prepare changed messages query:", err)
++		return
++	}
++	body, err := mac.chatDB.Prepare(attributedBodyQuery)
++	if err != nil {
++		mac.log.Warnln("Failed to prepare attributedBody query:", err)
++		return
++	}
++	mac.changes = &changeTracker{rows: rows, body: body, since: appleNanos(time.Now())}
++}
++
++func (c *changeTracker) changedSince(since int64) ([]changedRow, error) {
++	res, err := c.rows.Query(since)
++	if err != nil {
++		return nil, fmt.Errorf("error querying changed messages: %w", err)
++	}
++	defer res.Close()
++	var out []changedRow
++	for res.Next() {
++		var row changedRow
++		if err = res.Scan(&row.GUID, &row.Edited, &row.Retracted); err != nil {
++			return out, fmt.Errorf("error scanning changed message: %w", err)
++		}
++		out = append(out, row)
++	}
++	return out, res.Err()
++}
++
++// latestText is the text after the edit: Messages rewrites attributedBody,
++// the text column may still hold the first version.
++func (mac *macOSDatabase) latestText(guid string) string {
++	var blob []byte
++	if err := mac.changes.body.QueryRow(guid).Scan(&blob); err != nil || len(blob) == 0 {
++		return ""
++	}
++	decoded, err := meowDecodeAttributedString(blob)
++	if err != nil {
++		mac.log.Warnfln("Failed to decode attributedBody of edited %s: %v", guid, err)
++		return ""
++	}
++	return strings.TrimSpace(decoded.Content)
++}
++
++// changedMessages reads the messages edited or unsent after since and moves
++// the checkpoint past them.
++func (mac *macOSDatabase) changedMessages(since int64) ([]*imessage.Message, error) {
++	rows, err := mac.changes.changedSince(since)
++	if err != nil {
++		return nil, err
++	}
++	messages := make([]*imessage.Message, 0, len(rows))
++	for _, row := range rows {
++		res, err := mac.singleMessageQuery.Query(row.GUID)
++		if err != nil {
++			return messages, fmt.Errorf("error querying changed message: %w", err)
++		}
++		scanned, err := mac.scanMessages(res)
++		res.Close()
++		if err != nil {
++			return messages, err
++		}
++		if len(scanned) == 0 {
++			continue
++		}
++		msg := scanned[0]
++		msg.ChangedAt = fromAppleNanos(row.changedAt())
++		if row.Retracted > 0 {
++			msg.IsRetracted = true
++		} else {
++			msg.IsEdited = true
++			if text := mac.latestText(row.GUID); text != "" {
++				msg.Text = text
++			}
++		}
++		messages = append(messages, msg)
++	}
++	mac.changes.lock.Lock()
++	for _, row := range rows {
++		if row.changedAt() > mac.changes.since {
++			mac.changes.since = row.changedAt()
++		}
++	}
++	mac.changes.lock.Unlock()
++	return messages, nil
++}
++
++func (mac *macOSDatabase) pollChanges() []*imessage.Message {
++	if mac.changes == nil {
++		return nil
++	}
++	mac.changes.lock.Lock()
++	since := mac.changes.since
++	mac.changes.lock.Unlock()
++	messages, err := mac.changedMessages(since)
++	if err != nil {
++		mac.log.Warnln("Error reading edited/unsent messages after fsevent:", err)
++	}
++	return messages
++}
++
++// ChangesSince implements imessage.ChangeTracker: the messages edited or
++// unsent after since (the bridge's checkpoint), oldest change first. The
++// watcher goes on from the latest of them.
++func (mac *macOSDatabase) ChangesSince(since time.Time) ([]*imessage.Message, error) {
++	if mac.changes == nil {
++		return nil, nil
++	}
++	mac.changes.lock.Lock()
++	if ns := appleNanos(since); ns < mac.changes.since {
++		mac.changes.since = ns
++	}
++	start := mac.changes.since
++	mac.changes.lock.Unlock()
++	return mac.changedMessages(start)
++}
++
++// InjectMessage implements imessage.MessageInjector: the bridge's startup
++// catch-up goes through the same channel, and the same single consumer, as
++// the messages the watcher reads.
++func (mac *macOSDatabase) InjectMessage(msg *imessage.Message) {
++	mac.Messages <- msg
++}
+diff --git a/imessage/mac/changes_test.go b/imessage/mac/changes_test.go
+new file mode 100644
+index 0000000..d3c3287
+--- /dev/null
++++ b/imessage/mac/changes_test.go
+@@ -0,0 +1,149 @@
++package mac
++
++import (
++	"database/sql"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	log "maunium.net/go/maulogger/v2"
++
++	"go.mau.fi/mautrix-imessage/imessage"
++)
++
++// A chat.db with just what the queries read.
++const fakeChatDB = `
++CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT, service TEXT);
++CREATE TABLE chat (ROWID INTEGER PRIMARY KEY, guid TEXT, group_id TEXT);
++CREATE TABLE message (
++  ROWID INTEGER PRIMARY KEY, guid TEXT, date INTEGER, subject TEXT, text TEXT, attributedBody BLOB,
++  handle_id INTEGER, other_handle INTEGER, is_from_me INTEGER DEFAULT 0, date_read INTEGER DEFAULT 0,
++  is_delivered INTEGER DEFAULT 1, is_sent INTEGER DEFAULT 1, is_emote INTEGER DEFAULT 0, is_audio_message INTEGER DEFAULT 0,
++  thread_originator_guid TEXT, thread_originator_part TEXT, associated_message_guid TEXT, associated_message_type INTEGER DEFAULT 0,
++  group_title TEXT, item_type INTEGER DEFAULT 0, group_action_type INTEGER DEFAULT 0,
++  date_edited INTEGER DEFAULT 0 %s
++);
++CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER);
++CREATE TABLE attachment (ROWID INTEGER PRIMARY KEY, guid TEXT, filename TEXT, mime_type TEXT, transfer_name TEXT);
++CREATE TABLE message_attachment_join (message_id INTEGER, attachment_id INTEGER);
++INSERT INTO handle VALUES (1, 'contact-a', 'iMessage');
++INSERT INTO chat VALUES (1, 'any;-;contact-a', '');
++`
++
++func fakeMac(t *testing.T, withRetracted bool) *macOSDatabase {
++	t.Helper()
++	db, err := sql.Open("sqlite3", "file:"+filepath.Join(t.TempDir(), "chat.db"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	extra := ""
++	if withRetracted {
++		extra = ", date_retracted INTEGER DEFAULT 0"
++	}
++	if _, err = db.Exec(strings.Replace(fakeChatDB, "%s", extra, 1)); err != nil {
++		t.Fatal(err)
++	}
++	mac := &macOSDatabase{log: log.Create(), chatDB: db}
++	if mac.singleMessageQuery, err = db.Prepare(singleMessageQuery); err != nil {
++		t.Fatal(err)
++	}
++	if mac.attachmentsQuery, err = db.Prepare(attachmentsQuery); err != nil {
++		t.Fatal(err)
++	}
++	mac.prepareChanges()
++	if mac.changes == nil {
++		t.Fatal("changes not prepared")
++	}
++	return mac
++}
++
++func at(t time.Time) int64 { return appleNanos(t) }
++
++func addMessage(t *testing.T, mac *macOSDatabase, rowID int, guid, text string, sent, edited, retracted time.Time) {
++	t.Helper()
++	cols := "ROWID, guid, date, text, handle_id, date_edited"
++	vals := []any{rowID, guid, at(sent), text, 1, int64(0)}
++	if !edited.IsZero() {
++		vals[5] = at(edited)
++	}
++	if !retracted.IsZero() {
++		cols += ", date_retracted"
++		vals = append(vals, at(retracted))
++	}
++	q := "INSERT INTO message (" + cols + ") VALUES (?" + strings.Repeat(", ?", len(vals)-1) + ")"
++	if _, err := mac.chatDB.Exec(q, vals...); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := mac.chatDB.Exec("INSERT INTO chat_message_join VALUES (1, ?)", rowID); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func TestChangesSinceFlagsEditsAndUnsends(t *testing.T) {
++	mac := fakeMac(t, true)
++	base := time.Now().Add(-2 * time.Hour).Truncate(time.Second)
++	addMessage(t, mac, 1, "plain", "a", base, time.Time{}, time.Time{})
++	addMessage(t, mac, 2, "edited", "b2", base.Add(time.Minute), base.Add(3*time.Minute), time.Time{})
++	addMessage(t, mac, 3, "unsent", "", base.Add(2*time.Minute), base.Add(4*time.Minute), base.Add(4*time.Minute))
++	addMessage(t, mac, 4, "old-edit", "c", base.Add(-time.Hour), base.Add(-50*time.Minute), time.Time{})
++
++	got, err := mac.ChangesSince(base)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(got) != 2 {
++		t.Fatalf("want 2 changed messages, got %d", len(got))
++	}
++	if got[0].GUID != "edited" || !got[0].IsEdited || got[0].IsRetracted || got[0].Text != "b2" {
++		t.Errorf("first change: %+v", got[0])
++	}
++	if !got[0].ChangedAt.Equal(base.Add(3 * time.Minute)) {
++		t.Errorf("edit time: %v", got[0].ChangedAt)
++	}
++	if got[1].GUID != "unsent" || !got[1].IsRetracted {
++		t.Errorf("second change: %+v", got[1])
++	}
++
++	// The checkpoint moved past them: nothing new on the next poll.
++	if again := mac.pollChanges(); len(again) != 0 {
++		t.Errorf("poll after catch-up returned %d messages", len(again))
++	}
++	// A later edit is seen once.
++	if _, err = mac.chatDB.Exec("UPDATE message SET date_edited=?, text='a2' WHERE guid='plain'", at(base.Add(10*time.Minute))); err != nil {
++		t.Fatal(err)
++	}
++	next := mac.pollChanges()
++	if len(next) != 1 || next[0].GUID != "plain" || next[0].Text != "a2" || !next[0].IsEdited {
++		t.Fatalf("poll after a new edit: %+v", next)
++	}
++	if again := mac.pollChanges(); len(again) != 0 {
++		t.Errorf("edit seen twice")
++	}
++}
++
++func TestChangesWithoutDateRetracted(t *testing.T) {
++	mac := fakeMac(t, false)
++	base := time.Now().Add(-time.Hour).Truncate(time.Second)
++	addMessage(t, mac, 1, "edited", "x", base, base.Add(time.Minute), time.Time{})
++	got, err := mac.ChangesSince(base)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(got) != 1 || !got[0].IsEdited {
++		t.Fatalf("got %+v", got)
++	}
++}
++
++func TestChangesSinceNeverMovesTheCheckpointForward(t *testing.T) {
++	mac := fakeMac(t, true)
++	now := time.Now()
++	mac.changes.since = at(now.Add(-time.Hour))
++	if _, err := mac.ChangesSince(now); err != nil {
++		t.Fatal(err)
++	}
++	if mac.changes.since != at(now.Add(-time.Hour)) {
++		t.Errorf("checkpoint moved forward without a change")
++	}
++	var _ = imessage.AppleEpoch
++}
+diff --git a/imessage/mac/database.go b/imessage/mac/database.go
+index 1a68220..a2cfb9a 100644
+--- a/imessage/mac/database.go
++++ b/imessage/mac/database.go
+@@ -51,6 +51,7 @@ type macOSDatabase struct {
+ 	Messages                     chan *imessage.Message
+ 	ReadReceipts                 chan *imessage.ReadReceipt
+ 	stopWakeupDetecting          chan struct{}
++	changes                      *changeTracker
+ 	stopWatching                 chan struct{}
+ 	stopWait                     sync.WaitGroup
+ 
+diff --git a/imessage/mac/messages.go b/imessage/mac/messages.go
+index d14cce1..316b2ae 100644
+--- a/imessage/mac/messages.go
++++ b/imessage/mac/messages.go
+@@ -229,6 +229,8 @@ func (mac *macOSDatabase) prepareMessages() error {
+ 		return fmt.Errorf("failed to prepare recent chats query: %w", err)
+ 	}
+ 
++	mac.prepareChanges()
++
+ 	mac.Messages = make(chan *imessage.Message)
+ 	mac.ReadReceipts = make(chan *imessage.ReadReceipt)
+ 	return nil
+@@ -585,6 +587,9 @@ Loop:
+ 
+ 					mac.Messages <- message
+ 				}
++				for _, message := range mac.pollChanges() {
++					mac.Messages <- message
++				}
+ 				var newReceipts []*imessage.ReadReceipt
+ 				newReceipts, minReceiptTime, err = mac.getReadReceiptsSince(minReceiptTime)
+ 				if err != nil {
+diff --git a/imessage/struct.go b/imessage/struct.go
+index a26b0e4..9d0bf03 100644
+--- a/imessage/struct.go
++++ b/imessage/struct.go
+@@ -54,6 +54,8 @@ type Message struct {
+ 	IsAudioMessage bool `json:"is_audio_message"`
+ 	IsEdited       bool
+ 	IsRetracted    bool
++	// When the message was last edited or unsent in Messages (mac connector).
++	ChangedAt time.Time `json:"-"`
+ 
+ 	ReplyToGUID string   `json:"thread_originator_guid,omitempty"`
+ 	ReplyToPart int      `json:"thread_originator_part,omitempty"`
+diff --git a/main.go b/main.go
+index e48a2be..861453e 100644
+--- a/main.go
++++ b/main.go
+@@ -607,6 +607,7 @@ func (br *IMBridge) StartupSync() {
+ 			portal.Sync(true)
+ 		}
+ 	}
++	br.CatchUp()
+ 	br.ZLog.Info().Msg("Startup sync complete")
+ 	br.IM.PostStartupSyncHook()
+ }
+diff --git a/portal.go b/portal.go
+index 071e9fc..1302524 100644
+--- a/portal.go
++++ b/portal.go
+@@ -2134,6 +2134,12 @@ func (portal *Portal) HandleiMessage(msg *imessage.Message) id.EventID {
+ 		portal.Update(nil)
+ 	}
+ 
++	// Edits and unsends made in Messages (catchup.go)
++	if (msg.IsEdited || msg.IsRetracted) && msg.Tapback == nil && portal.handleiMessageChange(msg, dbMessage) {
++		overrideSuccess = true
++		return ""
++	}
++
+ 	// Handle message tapbacks
+ 	if msg.Tapback != nil {
+ 		portal.HandleiMessageTapback(msg)
