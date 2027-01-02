@@ -15,7 +15,7 @@ class MautrixImessage < Formula
   version "2026.05.14"
   sha256 "7286820d1ef9642f7459581e823777f8bcf6888929666a8ab7d759c4ce5cf140"
   license "AGPL-3.0-or-later"
-  revision 7
+  revision 8
 
   depends_on "cmake" => :build
   depends_on "go" => :build
@@ -82,6 +82,18 @@ class MautrixImessage < Formula
   # the bridge: an edit becomes an m.replace of the text part, dated when it
   # was made; an unsend a redaction. Matrix -> iMessage edits stay
   # unsupported: Messages' AppleScript dictionary cannot edit or unsend.
+  #
+  # Attachments not downloaded yet (imessage/mac/pending_attachments.go):
+  # with Messages in iCloud, a message sent from another device (the iPhone)
+  # can reach chat.db before Messages on the Mac has downloaded its
+  # attachment (filename still NULL, or the file not on disk yet). Upstream
+  # reads the row once, fails with "open : no such file or directory" and
+  # never tries again: the photo never reaches Matrix. Such a message is now
+  # held back and relayed, re-read from chat.db, once every attachment is on
+  # disk (whole, when `total_bytes` is known): rechecked after every chat.db
+  # change and on a timer (2 s doubling to 1 min), relayed as it is after
+  # 15 min. Live messages and the startup catch-up alike. Logs: message GUIDs
+  # and delays only.
   patch :DATA
 
   resource "libolm" do
@@ -2715,3 +2727,442 @@ index 071e9fc..1302524 100644
  	// Handle message tapbacks
  	if msg.Tapback != nil {
  		portal.HandleiMessageTapback(msg)
+diff --git a/imessage/mac/changes.go b/imessage/mac/changes.go
+index ad9b036..eea71ee 100644
+--- a/imessage/mac/changes.go
++++ b/imessage/mac/changes.go
+@@ -209,5 +209,8 @@ func (mac *macOSDatabase) ChangesSince(since time.Time) ([]*imessage.Message, er
+ // catch-up goes through the same channel, and the same single consumer, as
+ // the messages the watcher reads.
+ func (mac *macOSDatabase) InjectMessage(msg *imessage.Message) {
++	if mac.holdForAttachments(msg) {
++		return
++	}
+ 	mac.Messages <- msg
+ }
+diff --git a/imessage/mac/database.go b/imessage/mac/database.go
+index a2cfb9a..61f5edd 100644
+--- a/imessage/mac/database.go
++++ b/imessage/mac/database.go
+@@ -52,6 +52,7 @@ type macOSDatabase struct {
+ 	ReadReceipts                 chan *imessage.ReadReceipt
+ 	stopWakeupDetecting          chan struct{}
+ 	changes                      *changeTracker
++	attachmentWait               *attachmentWaiter
+ 	stopWatching                 chan struct{}
+ 	stopWait                     sync.WaitGroup
+ 
+diff --git a/imessage/mac/messages.go b/imessage/mac/messages.go
+index 316b2ae..dfc1841 100644
+--- a/imessage/mac/messages.go
++++ b/imessage/mac/messages.go
+@@ -230,6 +230,7 @@ func (mac *macOSDatabase) prepareMessages() error {
+ 	}
+ 
+ 	mac.prepareChanges()
++	mac.prepareAttachmentWaiter()
+ 
+ 	mac.Messages = make(chan *imessage.Message)
+ 	mac.ReadReceipts = make(chan *imessage.ReadReceipt)
+@@ -554,6 +555,9 @@ func (mac *macOSDatabase) Start(readyCallback func()) error {
+ 	}
+ 	readyCallback()
+ 	lastRowID := int(lastRowIDSQL.Int32)
++	// Messages waiting for Messages to download an attachment (pending_attachments.go).
++	attachmentTicker := time.NewTicker(pendingAttachmentTick)
++	defer attachmentTicker.Stop()
+ Loop:
+ 	for {
+ 		select {
+@@ -585,11 +589,17 @@ Loop:
+ 						continue
+ 					}
+ 
++					if mac.holdForAttachments(message) {
++						continue
++					}
+ 					mac.Messages <- message
+ 				}
+ 				for _, message := range mac.pollChanges() {
+ 					mac.Messages <- message
+ 				}
++				for _, message := range mac.releaseAttachments(true) {
++					mac.Messages <- message
++				}
+ 				var newReceipts []*imessage.ReadReceipt
+ 				newReceipts, minReceiptTime, err = mac.getReadReceiptsSince(minReceiptTime)
+ 				if err != nil {
+@@ -599,6 +609,14 @@ Loop:
+ 					mac.ReadReceipts <- receipt
+ 				}
+ 			}()
++		case <-attachmentTicker.C:
++			go func() {
++				handleLock.Lock()
++				defer handleLock.Unlock()
++				for _, message := range mac.releaseAttachments(false) {
++					mac.Messages <- message
++				}
++			}()
+ 		case err := <-watcher.Errors:
+ 			return fmt.Errorf("error in watcher: %w", err)
+ 		case <-stop:
+diff --git a/imessage/mac/pending_attachments.go b/imessage/mac/pending_attachments.go
+new file mode 100644
+index 0000000..92207ce
+--- /dev/null
++++ b/imessage/mac/pending_attachments.go
+@@ -0,0 +1,203 @@
++// mautrix-imessage - A Matrix-iMessage puppeting bridge.
++// Copyright (C) 2027 FlowHub
++//
++// This program is free software: you can redistribute it and/or modify
++// it under the terms of the GNU Affero General Public License as published by
++// the Free Software Foundation, either version 3 of the License, or
++// (at your option) any later version.
++//
++// This program is distributed in the hope that it will be useful,
++// but WITHOUT ANY WARRANTY; without even the implied warranty of
++// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++// GNU Affero General Public License for more details.
++//
++// You should have received a copy of the GNU Affero General Public License
++// along with this program.  If not, see <https://www.gnu.org/licenses/>.
++
++package mac
++
++// Attachments not downloaded yet.
++//
++// With Messages in iCloud, a message sent from another device (the iPhone)
++// can reach chat.db before Messages on the Mac has downloaded its
++// attachment: the attachment row is there, but its filename is still NULL,
++// or the file is not (fully) on disk yet. The watcher read the row once, the
++// bridge failed with "open : no such file or directory", and nothing ever
++// tried again: the photo never reached Matrix.
++//
++// attachmentWaiter holds such a message back. It is handed to the bridge,
++// re-read from chat.db, as soon as every attachment is on disk, or after
++// pendingAttachmentMaxWait as it is (the text is not lost, and the bridge
++// reports the missing media as before). It is rechecked after every chat.db
++// change (the download rewrites the attachment row) and on a timer, with a
++// delay that doubles up to pendingAttachmentMaxDelay.
++
++import (
++	"database/sql"
++	"os"
++	"path/filepath"
++	"sort"
++	"strings"
++	"sync"
++	"time"
++
++	"go.mau.fi/mautrix-imessage/imessage"
++)
++
++const (
++	pendingAttachmentFirstDelay = 2 * time.Second
++	pendingAttachmentMaxDelay   = time.Minute
++	pendingAttachmentMaxWait    = 15 * time.Minute
++	// How often the watcher looks at the waiting messages whose delay is up.
++	pendingAttachmentTick = time.Second
++)
++
++const attachmentTotalBytesQuery = `SELECT COALESCE(total_bytes, 0) FROM attachment WHERE guid = $1`
++
++type pendingMessage struct {
++	msg   *imessage.Message
++	since time.Time
++	next  time.Time
++	delay time.Duration
++}
++
++type attachmentWaiter struct {
++	lock       sync.Mutex
++	pending    map[string]*pendingMessage // message GUID
++	totalBytes *sql.Stmt                  // nil: chat.db has no total_bytes, size not checked
++	now        func() time.Time
++}
++
++func (mac *macOSDatabase) prepareAttachmentWaiter() {
++	w := &attachmentWaiter{pending: make(map[string]*pendingMessage), now: time.Now}
++	if columnExists(mac.chatDB, "attachment", "total_bytes") {
++		stmt, err := mac.chatDB.Prepare(attachmentTotalBytesQuery)
++		if err != nil {
++			mac.log.Warnln("Failed to prepare attachment size query, partial downloads won't be detected:", err)
++		} else {
++			w.totalBytes = stmt
++		}
++	}
++	mac.attachmentWait = w
++}
++
++func expandHome(path string) string {
++	if strings.HasPrefix(path, "~/") {
++		if home, err := os.UserHomeDir(); err == nil {
++			return filepath.Join(home, path[2:])
++		}
++	}
++	return path
++}
++
++// attachmentsReady says whether every attachment the bridge will read is
++// on disk, whole when chat.db knows its size.
++func (w *attachmentWaiter) attachmentsReady(msg *imessage.Message) bool {
++	for _, attachment := range msg.Attachments {
++		if attachment == nil {
++			continue
++		}
++		if attachment.PathOnDisk == "" {
++			return false
++		}
++		info, err := os.Stat(expandHome(attachment.PathOnDisk))
++		if err != nil || info.IsDir() {
++			return false
++		}
++		if w.totalBytes != nil && attachment.GUID != "" {
++			var total int64
++			if err = w.totalBytes.QueryRow(attachment.GUID).Scan(&total); err == nil && total > 0 && info.Size() < total {
++				return false
++			}
++		}
++	}
++	return true
++}
++
++// holdForAttachments keeps msg back and returns true if one of its
++// attachments is not on disk yet. Messages without attachments, tapbacks,
++// edits and unsends are never held.
++func (mac *macOSDatabase) holdForAttachments(msg *imessage.Message) bool {
++	w := mac.attachmentWait
++	if w == nil || len(msg.Attachments) == 0 || msg.Tapback != nil || msg.IsEdited || msg.IsRetracted {
++		return false
++	}
++	w.lock.Lock()
++	defer w.lock.Unlock()
++	if _, waiting := w.pending[msg.GUID]; waiting {
++		// Seen again (catch-up, ROWID watcher): still one message.
++		return true
++	}
++	if w.attachmentsReady(msg) {
++		return false
++	}
++	now := w.now()
++	w.pending[msg.GUID] = &pendingMessage{msg: msg, since: now, next: now.Add(pendingAttachmentFirstDelay), delay: pendingAttachmentFirstDelay}
++	mac.log.Infofln("Attachment of %s not downloaded by Messages yet, holding the message until it is (%d waiting)", msg.GUID, len(w.pending))
++	return true
++}
++
++// reread reads the message again from chat.db, for the attachment paths
++// Messages filled in since.
++func (mac *macOSDatabase) reread(guid string) *imessage.Message {
++	res, err := mac.singleMessageQuery.Query(guid)
++	if err != nil {
++		mac.log.Warnfln("Error re-reading %s for its attachments: %v", guid, err)
++		return nil
++	}
++	defer res.Close()
++	scanned, err := mac.scanMessages(res)
++	if err != nil || len(scanned) == 0 {
++		if err != nil {
++			mac.log.Warnfln("Error re-reading %s for its attachments: %v", guid, err)
++		}
++		return nil
++	}
++	return scanned[0]
++}
++
++// releaseAttachments returns the held messages that can go now: every
++// attachment on disk, or waited too long. all rechecks every waiting message
++// (chat.db changed), otherwise only those whose delay is up.
++func (mac *macOSDatabase) releaseAttachments(all bool) []*imessage.Message {
++	w := mac.attachmentWait
++	if w == nil {
++		return nil
++	}
++	w.lock.Lock()
++	defer w.lock.Unlock()
++	if len(w.pending) == 0 {
++		return nil
++	}
++	now := w.now()
++	var out []*imessage.Message
++	for guid, p := range w.pending {
++		if !all && now.Before(p.next) {
++			continue
++		}
++		msg := p.msg
++		if fresh := mac.reread(guid); fresh != nil {
++			msg = fresh
++			p.msg = fresh
++		}
++		switch {
++		case w.attachmentsReady(msg):
++			mac.log.Infofln("Attachment of %s downloaded after %s, relaying the message", guid, now.Sub(p.since).Round(time.Second))
++		case now.Sub(p.since) >= pendingAttachmentMaxWait:
++			mac.log.Warnfln("Attachment of %s still not downloaded after %s, relaying the message without it", guid, now.Sub(p.since).Round(time.Second))
++		default:
++			if !all {
++				p.delay *= 2
++				if p.delay > pendingAttachmentMaxDelay {
++					p.delay = pendingAttachmentMaxDelay
++				}
++				p.next = now.Add(p.delay)
++			}
++			continue
++		}
++		delete(w.pending, guid)
++		out = append(out, msg)
++	}
++	sort.SliceStable(out, func(i, j int) bool { return out[i].Time.Before(out[j].Time) })
++	return out
++}
+diff --git a/imessage/mac/pending_attachments_test.go b/imessage/mac/pending_attachments_test.go
+new file mode 100644
+index 0000000..f52c37d
+--- /dev/null
++++ b/imessage/mac/pending_attachments_test.go
+@@ -0,0 +1,144 @@
++package mac
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++)
++
++// fakeMacWithAttachments is fakeMac with the attachment columns the waiter
++// reads, a fake clock, and message "photo" (ROWID 1) carrying attachment
++// "att" whose filename is still NULL, as Messages leaves it before the
++// download.
++func fakeMacWithAttachments(t *testing.T) (*macOSDatabase, *time.Time) {
++	t.Helper()
++	mac := fakeMac(t, true)
++	if _, err := mac.chatDB.Exec("ALTER TABLE attachment ADD COLUMN total_bytes INTEGER DEFAULT 0"); err != nil {
++		t.Fatal(err)
++	}
++	mac.prepareAttachmentWaiter()
++	now := time.Date(2027, 1, 2, 10, 6, 0, 0, time.UTC)
++	mac.attachmentWait.now = func() time.Time { return now }
++	addMessage(t, mac, 1, "photo", "", now, time.Time{}, time.Time{})
++	if _, err := mac.chatDB.Exec("INSERT INTO attachment (ROWID, guid, filename, mime_type, transfer_name, total_bytes) VALUES (1, 'att', NULL, 'image/heic', 'IMG.HEIC', 4)"); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := mac.chatDB.Exec("INSERT INTO message_attachment_join VALUES (1, 1)"); err != nil {
++		t.Fatal(err)
++	}
++	return mac, &now
++}
++
++func setAttachmentFile(t *testing.T, mac *macOSDatabase, content string) string {
++	t.Helper()
++	path := filepath.Join(t.TempDir(), "IMG.HEIC")
++	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := mac.chatDB.Exec("UPDATE attachment SET filename = ? WHERE guid = 'att'", path); err != nil {
++		t.Fatal(err)
++	}
++	return path
++}
++
++func TestAttachmentHeldUntilDownloaded(t *testing.T) {
++	mac, now := fakeMacWithAttachments(t)
++	msg := mac.reread("photo")
++	if msg == nil || len(msg.Attachments) != 1 || msg.Attachments[0].PathOnDisk != "" {
++		t.Fatalf("fixture: %+v", msg)
++	}
++	if !mac.holdForAttachments(msg) {
++		t.Fatal("message with an attachment not downloaded yet was not held")
++	}
++	if !mac.holdForAttachments(msg) {
++		t.Fatal("message seen again (catch-up) was not kept with the first")
++	}
++	if out := mac.releaseAttachments(true); len(out) != 0 {
++		t.Fatalf("released before the download: %d", len(out))
++	}
++
++	// Filename set, file only partly written: still waiting.
++	path := setAttachmentFile(t, mac, "ab")
++	*now = now.Add(3 * time.Second)
++	if out := mac.releaseAttachments(false); len(out) != 0 {
++		t.Fatal("released with a partial file")
++	}
++
++	// Whole file: released once, re-read with its path.
++	if err := os.WriteFile(path, []byte("abcd"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	out := mac.releaseAttachments(true)
++	if len(out) != 1 || out[0].GUID != "photo" || out[0].Attachments[0].PathOnDisk != path {
++		t.Fatalf("after the download: %+v", out)
++	}
++	if _, err := out[0].Attachments[0].Read(); err != nil {
++		t.Fatalf("released attachment unreadable: %v", err)
++	}
++	if again := mac.releaseAttachments(true); len(again) != 0 {
++		t.Error("released twice")
++	}
++}
++
++func TestAttachmentBackoffAndGiveUp(t *testing.T) {
++	mac, now := fakeMacWithAttachments(t)
++	if !mac.holdForAttachments(mac.reread("photo")) {
++		t.Fatal("not held")
++	}
++	p := mac.attachmentWait.pending["photo"]
++	*now = now.Add(time.Second)
++	mac.releaseAttachments(false)
++	if p.delay != pendingAttachmentFirstDelay {
++		t.Fatalf("checked before its delay: delay %s", p.delay)
++	}
++	for i := 0; i < 10; i++ {
++		*now = p.next
++		mac.releaseAttachments(false)
++	}
++	if p.delay != pendingAttachmentMaxDelay {
++		t.Fatalf("delay %s, want it capped at %s", p.delay, pendingAttachmentMaxDelay)
++	}
++	*now = p.since.Add(pendingAttachmentMaxWait)
++	out := mac.releaseAttachments(false)
++	if len(out) != 1 || out[0].GUID != "photo" {
++		t.Fatalf("not released after the maximum wait: %+v", out)
++	}
++	if len(mac.attachmentWait.pending) != 0 {
++		t.Error("still pending after giving up")
++	}
++}
++
++func TestReadyAttachmentsNotHeld(t *testing.T) {
++	mac, _ := fakeMacWithAttachments(t)
++	setAttachmentFile(t, mac, "abcd")
++	if mac.holdForAttachments(mac.reread("photo")) {
++		t.Error("message whose attachment is on disk was held")
++	}
++	addMessage(t, mac, 2, "text-only", "hello", time.Now(), time.Time{}, time.Time{})
++	if mac.holdForAttachments(mac.reread("text-only")) {
++		t.Error("message without attachment was held")
++	}
++}
++
++func TestNoTotalBytesColumn(t *testing.T) {
++	mac := fakeMac(t, true)
++	mac.prepareAttachmentWaiter()
++	if mac.attachmentWait.totalBytes != nil {
++		t.Fatal("size query prepared without total_bytes")
++	}
++	addMessage(t, mac, 1, "photo", "", time.Now(), time.Time{}, time.Time{})
++	path := filepath.Join(t.TempDir(), "IMG.HEIC")
++	if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := mac.chatDB.Exec("INSERT INTO attachment VALUES (1, 'att', ?, 'image/heic', 'IMG.HEIC')", path); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := mac.chatDB.Exec("INSERT INTO message_attachment_join VALUES (1, 1)"); err != nil {
++		t.Fatal(err)
++	}
++	if mac.holdForAttachments(mac.reread("photo")) {
++		t.Error("held although the file is on disk")
++	}
++}
